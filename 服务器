@@ -1,0 +1,359 @@
+import time
+import psutil
+import socket
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+# 保存上一次网络计数，用于计算实时速率
+_last_net_io = None
+_last_net_time = None
+
+def get_system_status():
+    global _last_net_io, _last_net_time
+
+    # 1. CPU 使用率
+    cpu_percent = psutil.cpu_percent(interval=0.1)
+
+    # 2. 内存信息
+    mem = psutil.virtual_memory()
+    mem_info = {
+        "total_gb": round(mem.total / 1024**3, 2),
+        "used_gb": round(mem.used / 1024**3, 2),
+        "percent": mem.percent
+    }
+
+    # 3. 磁盘信息（根分区）
+    disk = psutil.disk_usage('/')
+    disk_info = {
+        "total_gb": round(disk.total / 1024**3, 2),
+        "used_gb": round(disk.used / 1024**3, 2),
+        "percent": disk.percent
+    }
+
+    # 4. 网络速率计算
+    net_io = psutil.net_io_counters()
+    now = time.time()
+    net_up = 0
+    net_down = 0
+    if _last_net_io is not None and _last_net_time is not None:
+        interval = now - _last_net_time
+        if interval > 0:
+            net_up = round((net_io.bytes_sent - _last_net_io.bytes_sent) / interval / 1024**2, 2)
+            net_down = round((net_io.bytes_recv - _last_net_io.bytes_recv) / interval / 1024**2, 2)
+    _last_net_io = net_io
+    _last_net_time = now
+
+    # 5. 系统基础信息
+    boot_time = psutil.boot_time()
+    uptime_seconds = time.time() - boot_time
+    days = int(uptime_seconds // 86400)
+    hours = int((uptime_seconds % 86400) // 3600)
+
+    # 获取本机IP
+    ip = "未知"
+    try:
+        for name, addrs in psutil.net_if_addrs().items():
+            if name == "lo":
+                continue
+            for addr in addrs:
+                if addr.family == socket.AF_INET:
+                    ip = addr.address
+                    break
+            if ip != "未知":
+                break
+    except:
+        pass
+
+    system_info = {
+        "hostname": socket.gethostname(),
+        "os": f"银河麒麟 {psutil.platform.platform()}",
+        "uptime": f"{days} 天 {hours} 小时",
+        "cpu_model": psutil.cpu_info().model_name,
+        "cpu_cores": psutil.cpu_count(logical=True),
+        "ip": ip,
+        "update_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    }
+
+    return {
+        "cpu_percent": cpu_percent,
+        "memory": mem_info,
+        "disk": disk_info,
+        "network": {
+            "up_mbps": net_up,
+            "down_mbps": net_down,
+            "total_mbps": round(net_up + net_down, 2)
+        },
+        "system": system_info
+    }
+
+# API 接口：返回服务器状态 JSON
+@app.route('/api/status')
+def api_status():
+    return jsonify(get_system_status())
+
+# 首页：返回监控面板
+@app.route('/')
+def index():
+    return HTML_TEMPLATE
+
+# 内嵌前端页面
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>麒麟服务器监控面板</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: #0f172a;
+            color: #e2e8f0;
+            padding: 20px;
+        }
+        .container { max-width: 1400px; margin: 0 auto; }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 24px;
+            padding-bottom: 16px;
+            border-bottom: 1px solid #334155;
+        }
+        .header h1 { font-size: 24px; font-weight: 600; }
+        .status-badge {
+            padding: 6px 12px;
+            border-radius: 20px;
+            background: #10b981;
+            color: white;
+            font-size: 14px;
+        }
+        .cards-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        .card {
+            background: #1e293b;
+            border-radius: 12px;
+            padding: 20px;
+            border: 1px solid #334155;
+        }
+        .card-title { font-size: 14px; color: #94a3b8; margin-bottom: 8px; }
+        .card-value { font-size: 28px; font-weight: 700; margin-bottom: 8px; }
+        .progress-bar { height: 8px; background: #334155; border-radius: 4px; overflow: hidden; }
+        .progress-fill { height: 100%; border-radius: 4px; transition: width 0.5s ease; }
+        .charts-grid {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        .chart-card {
+            background: #1e293b;
+            border-radius: 12px;
+            padding: 20px;
+            border: 1px solid #334155;
+        }
+        .chart-title { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
+        .info-table { width: 100%; border-collapse: collapse; }
+        .info-table td {
+            padding: 10px 0;
+            border-bottom: 1px solid #334155;
+            font-size: 14px;
+        }
+        .info-table td:first-child { color: #94a3b8; width: 40%; }
+        .refresh-btn {
+            background: #3b82f6;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        .refresh-btn:hover { background: #2563eb; }
+        @media (max-width: 1024px) {
+            .cards-grid { grid-template-columns: repeat(2, 1fr); }
+            .charts-grid { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🖥️ 麒麟服务器状态监控</h1>
+            <div style="display: flex; gap: 12px; align-items: center;">
+                <span class="status-badge">● 运行中</span>
+                <button class="refresh-btn" onclick="refreshData()">手动刷新</button>
+            </div>
+        </div>
+
+        <div class="cards-grid">
+            <div class="card">
+                <div class="card-title">CPU 使用率</div>
+                <div class="card-value" id="cpuValue">0%</div>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="cpuBar" style="width: 0%; background: #3b82f6;"></div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-title">内存使用率</div>
+                <div class="card-value" id="memValue">0%</div>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="memBar" style="width: 0%; background: #10b981;"></div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-title">磁盘使用率</div>
+                <div class="card-value" id="diskValue">0%</div>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="diskBar" style="width: 0%; background: #f59e0b;"></div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-title">网络吞吐</div>
+                <div class="card-value" id="netValue">0 MB/s</div>
+                <div style="font-size: 12px; color: #94a3b8;">
+                    上行: <span id="netUp">0</span> MB/s | 下行: <span id="netDown">0</span> MB/s
+                </div>
+            </div>
+        </div>
+
+        <div class="charts-grid">
+            <div class="chart-card">
+                <div class="chart-title">CPU & 内存 实时趋势（近60秒）</div>
+                <canvas id="lineChart" height="120"></canvas>
+            </div>
+            <div class="chart-card">
+                <div class="chart-title">磁盘使用占比</div>
+                <canvas id="diskChart" height="200"></canvas>
+            </div>
+        </div>
+
+        <div class="chart-card">
+            <div class="chart-title">系统基本信息</div>
+            <table class="info-table">
+                <tr><td>主机名</td><td id="hostname">-</td></tr>
+                <tr><td>操作系统</td><td id="os">-</td></tr>
+                <tr><td>运行时间</td><td id="uptime">-</td></tr>
+                <tr><td>CPU 型号</td><td id="cpuModel">-</td></tr>
+                <tr><td>CPU 核心数</td><td id="cpuCores">-</td></tr>
+                <tr><td>总内存</td><td id="totalMem">-</td></tr>
+                <tr><td>IP 地址</td><td id="ip">-</td></tr>
+                <tr><td>最后更新</td><td id="lastUpdate">-</td></tr>
+            </table>
+        </div>
+    </div>
+
+    <script>
+        const ctx = document.getElementById('lineChart').getContext('2d');
+        const labels = Array(60).fill('');
+        const cpuData = Array(60).fill(0);
+        const memData = Array(60).fill(0);
+
+        const lineChart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: labels,
+                datasets: [
+                    {
+                        label: 'CPU %',
+                        data: cpuData,
+                        borderColor: '#3b82f6',
+                        backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                        fill: true,
+                        tension: 0.4,
+                        pointRadius: 0
+                    },
+                    {
+                        label: '内存 %',
+                        data: memData,
+                        borderColor: '#10b981',
+                        backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                        fill: true,
+                        tension: 0.4,
+                        pointRadius: 0
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { labels: { color: '#e2e8f0' } } },
+                scales: {
+                    y: { beginAtZero: true, max: 100, grid: { color: '#334155' }, ticks: { color: '#94a3b8' } },
+                    x: { grid: { display: false }, ticks: { color: '#94a3b8' } }
+                }
+            }
+        });
+
+        const diskCtx = document.getElementById('diskChart').getContext('2d');
+        const diskChart = new Chart(diskCtx, {
+            type: 'doughnut',
+            data: {
+                labels: ['已使用', '剩余'],
+                datasets: [{
+                    data: [0, 100],
+                    backgroundColor: ['#f59e0b', '#334155'],
+                    borderWidth: 0
+                }]
+            },
+            options: {
+                responsive: true,
+                plugins: { legend: { position: 'bottom', labels: { color: '#e2e8f0', padding: 15 } } }
+            }
+        });
+
+        async function refreshData() {
+            try {
+                const res = await fetch('/api/status');
+                const data = await res.json();
+
+                document.getElementById('cpuValue').textContent = data.cpu_percent + '%';
+                document.getElementById('cpuBar').style.width = data.cpu_percent + '%';
+                document.getElementById('memValue').textContent = data.memory.percent + '%';
+                document.getElementById('memBar').style.width = data.memory.percent + '%';
+                document.getElementById('diskValue').textContent = data.disk.percent + '%';
+                document.getElementById('diskBar').style.width = data.disk.percent + '%';
+                document.getElementById('netValue').textContent = data.network.total_mbps + ' MB/s';
+                document.getElementById('netUp').textContent = data.network.up_mbps;
+                document.getElementById('netDown').textContent = data.network.down_mbps;
+
+                document.getElementById('hostname').textContent = data.system.hostname;
+                document.getElementById('os').textContent = data.system.os;
+                document.getElementById('uptime').textContent = data.system.uptime;
+                document.getElementById('cpuModel').textContent = data.system.cpu_model;
+                document.getElementById('cpuCores').textContent = data.system.cpu_cores + ' 核';
+                document.getElementById('totalMem').textContent = data.memory.total_gb + ' GB';
+                document.getElementById('ip').textContent = data.system.ip;
+                document.getElementById('lastUpdate').textContent = data.system.update_time;
+
+                cpuData.shift();
+                cpuData.push(data.cpu_percent);
+                memData.shift();
+                memData.push(data.memory.percent);
+                lineChart.update('none');
+
+                diskChart.data.datasets[0].data = [data.disk.percent, 100 - data.disk.percent];
+                diskChart.update('none');
+            } catch (e) {
+                console.error('获取数据失败:', e);
+            }
+        }
+
+        setInterval(refreshData, 1000);
+        refreshData();
+    </script>
+</body>
+</html>
+"""
+
+if __name__ == '__main__':
+    # 预热 CPU 使用率计算
+    psutil.cpu_percent(interval=0.1)
+    app.run(host='0.0.0.0', port=5000, debug=False)
